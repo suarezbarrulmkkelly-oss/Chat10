@@ -1,0 +1,156 @@
+-- ServerScriptService/CreateRemotesOnce.lua
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local names = {"Remote_BanPlayer", "Remote_UnbanPlayer", "Remote_RequestBanStatus"}
+for _, name in ipairs(names) do
+    if not ReplicatedStorage:FindFirstChild(name) then
+        local ev = Instance.new("RemoteEvent")
+        ev.Name = name
+        ev.Parent = ReplicatedStorage
+        print("Created remote:", name)
+    end
+end
+-- ServerScriptService/BanService.lua
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local BAN_DS = DataStoreService:GetDataStore("MyGameBanDS_v1") -- cambia el nombre si quieres
+
+-- Remote events
+local RemoteBan = ReplicatedStorage:WaitForChild("Remote_BanPlayer")
+local RemoteUnban = ReplicatedStorage:WaitForChild("Remote_UnbanPlayer")
+local RemoteRequest = ReplicatedStorage:WaitForChild("Remote_RequestBanStatus")
+
+-- Lista de administradores (por UserId). Solo ellos pueden banear/unbanear.
+local ADMINS = {
+    -- Añade los UserId de los que pueden usar el hub
+    [12345678] = true, -- ejemplo, sustituye por tus IDs
+    [87654321] = true,
+}
+
+local function isAdmin(player)
+    return ADMINS[player.UserId] == true
+end
+
+-- Guardar ban en DataStore. Key por UserId string.
+local function setBan(userId, reason)
+    local key = "banned_" .. tostring(userId)
+    local success, err = pcall(function()
+        BAN_DS:SetAsync(key, {reason = reason or "No reason", time = os.time()})
+    end)
+    return success, err
+end
+
+local function removeBan(userId)
+    local key = "banned_" .. tostring(userId)
+    local success, err = pcall(function()
+        BAN_DS:RemoveAsync(key)
+    end)
+    return success, err
+end
+
+local function checkBan(userId)
+    local key = "banned_" .. tostring(userId)
+    local ok, data = pcall(function()
+        return BAN_DS:GetAsync(key)
+    end)
+    if not ok then
+        warn("DataStore GetAsync failed for", userId, data)
+        return false, nil
+    end
+    return data ~= nil, data
+end
+
+-- On player added: check ban and kick if banned
+Players.PlayerAdded:Connect(function(player)
+    local banned, banData = checkBan(player.UserId)
+    if banned then
+        local msg = "Has sido baneado permanentemente de este juego.\nMotivo: " .. (banData.reason or "Sin motivo")
+        -- Kick and prevent rejoin to this place by storing ban in DataStore (already done)
+        player:Kick(msg)
+    end
+end)
+
+-- Remote handlers
+RemoteBan.OnServerEvent:Connect(function(adminPlayer, targetName, reason)
+    -- Validate admin
+    if not isAdmin(adminPlayer) then
+        warn(adminPlayer.Name, "intentó banear sin permisos.")
+        return
+    end
+
+    if type(targetName) ~= "string" or targetName == "" then
+        return
+    end
+
+    local success, userIdOrErr = pcall(function()
+        return Players:GetUserIdFromNameAsync(targetName)
+    end)
+    if not success then
+        RemoteRequest:FireClient(adminPlayer, false, "No se encontró el usuario: " .. tostring(userIdOrErr))
+        return
+    end
+
+    local targetUserId = userIdOrErr
+    local ok, err = setBan(targetUserId, reason)
+    if not ok then
+        RemoteRequest:FireClient(adminPlayer, false, "Error guardando ban: "..tostring(err))
+        return
+    end
+
+    -- Si está en el servidor, kickéalo con mensaje
+    local tgt = Players:GetPlayerByUserId(targetUserId)
+    if tgt then
+        pcall(function()
+            tgt:Kick("Has sido baneado permanentemente de este juego.\nMotivo: " .. (reason or "Sin motivo"))
+        end)
+    end
+
+    RemoteRequest:FireClient(adminPlayer, true, "Usuario baneado correctamente: "..targetName)
+end)
+
+RemoteUnban.OnServerEvent:Connect(function(adminPlayer, targetName)
+    if not isAdmin(adminPlayer) then
+        warn(adminPlayer.Name, "intentó unbanear sin permisos.")
+        return
+    end
+
+    if type(targetName) ~= "string" or targetName == "" then
+        return
+    end
+
+    local success, userIdOrErr = pcall(function()
+        return Players:GetUserIdFromNameAsync(targetName)
+    end)
+    if not success then
+        RemoteRequest:FireClient(adminPlayer, false, "No se encontró el usuario: " .. tostring(userIdOrErr))
+        return
+    end
+
+    local targetUserId = userIdOrErr
+    local ok, err = removeBan(targetUserId)
+    if not ok then
+        RemoteRequest:FireClient(adminPlayer, false, "Error removiendo ban: "..tostring(err))
+        return
+    end
+
+    RemoteRequest:FireClient(adminPlayer, true, "Usuario desbaneado correctamente: "..targetName)
+end)
+
+-- Optional: handle requests from client to check if a given username is banned (not required)
+RemoteRequest.OnServerEvent:Connect(function(player, cmd, username)
+    if cmd == "check" and type(username) == "string" then
+        local success, userIdOrErr = pcall(function() return Players:GetUserIdFromNameAsync(username) end)
+        if not success then
+            RemoteRequest:FireClient(player, false, "No se encontró el usuario")
+            return
+        end
+        local banned, data = checkBan(userIdOrErr)
+        if banned then
+            RemoteRequest:FireClient(player, true, "BANEADO: "..(data.reason or "Sin motivo"))
+        else
+            RemoteRequest:FireClient(player, true, "NO BANEADO")
+        end
+    end
+end)
